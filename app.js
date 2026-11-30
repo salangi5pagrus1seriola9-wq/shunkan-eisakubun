@@ -362,6 +362,7 @@ function renderAdd(params = {}) {
       <div class="row"><div style="flex:1">${deckSelect('adeck', deck)}</div><button class="btn" id="newdeck" type="button" style="flex:none">新しいファイル</button></div>
       <label class="field"><span>和文（出題）</span><textarea id="jp" lang="ja" placeholder="例：結論から申し上げると、予算の追加は必要ありません。">${esc(params.jp || '')}</textarea></label>
       <label class="field"><span>英文（正解）</span><textarea id="en" lang="en" autocapitalize="sentences" placeholder="例：To get straight to the point, we don't need any additional budget.">${esc(params.en || '')}</textarea></label>
+      <div class="field"><span class="small muted" style="font-weight:600">出題時のヒント（自動）</span><div class="hint preview" id="hintPrev" lang="en"></div></div>
       <label class="field"><span>メモ（任意）</span><input type="text" id="note" value="${esc(params.note || '')}" placeholder="例：会議で結論を先に言うとき"></label>
       <p class="small muted" id="hint">片方だけでも保存できます。下書きとして一覧に入り、あとでAIでまとめて補完できます。</p>
       <button class="btn primary block" id="save" type="button">保存して次へ</button>
@@ -376,12 +377,14 @@ function renderAdd(params = {}) {
     renderAdd({ jp: $('#jp')?.value, en: $('#en')?.value, note: $('#note')?.value }); toast(`「${name}」を作りました`);
   });
   const jp = $('#jp'), en = $('#en'), note = $('#note');
+  const prev = () => { $('#hintPrev').innerHTML = en.value.trim() ? initialsHintHTML(en.value) : '<span class="small">英文を入力すると、ここに頭文字ヒントが自動で作られます</span>'; };
+  en.oninput = prev; prev();
   const doSave = () => {
     const J = jp.value.trim(), E = en.value.trim();
     if (!J && !E) { toast('和文か英文を入力してください'); return; }
     const c = newCard({ jp: J, en: E, note: note.value, deck });
     db.cards.push(c); db.settings.lastDeck = deck; save(); updateBadges();
-    jp.value = en.value = note.value = '';
+    jp.value = en.value = note.value = ''; prev();
     toast(isDraft(c) ? '下書きとして保存しました' : '保存しました', { label: '取り消す', fn: () => { db.cards = db.cards.filter((x) => x.id !== c.id); save(); updateBadges(); } });
     jp.focus();
   };
@@ -493,6 +496,7 @@ function openEditor(card) {
       ${deckSelect('edeck', card.deck)}
       <label class="field"><span>和文（出題）</span><textarea id="ejp" lang="ja">${esc(card.jp)}</textarea></label>
       <label class="field"><span>英文（正解）</span><textarea id="een" lang="en">${esc(card.en)}</textarea></label>
+      <div class="hint preview" id="ehint" lang="en">${initialsHintHTML(card.en)}</div>
       <label class="field"><span>メモ</span><textarea id="enote" style="min-height:56px">${esc(card.note)}</textarea></label>
       <p class="small muted">登録 ${fmtDate(card.created)}・復習 ${card.reps}回・失敗 ${card.lapses}回</p>
       <div class="row"><button class="btn primary" id="es" type="button" style="flex:1">保存</button><button class="btn ghost" id="ec" type="button">閉じる</button></div>
@@ -508,6 +512,7 @@ function openEditor(card) {
       db.cards[i] = { ...db.cards[i], ...patch, updated: Date.now() };
       save(); closeDialog(); current = null; render();
     };
+    $('#een', d).oninput = (e) => { $('#ehint', d).innerHTML = initialsHintHTML(e.target.value); };
     $('#ec', d).onclick = closeDialog;
     $('#es', d).onclick = () => commit({ jp: $('#ejp', d).value.trim(), en: $('#een', d).value.trim(), note: $('#enote', d).value.trim(), deck: $('#edeck', d).value });
     $('#esus', d).onclick = () => commit({ suspended: !card.suspended });
@@ -609,6 +614,7 @@ function renderSettings() {
     <div class="panel stack">
       <p class="small muted" style="margin:0">データはこのiPhoneの中だけに保存されています。月に一度ほど書き出して、iCloud Driveなどに保存しておくと安心です。${s.lastBackup ? `前回：${fmtDate(s.lastBackup)}` : 'まだ書き出していません。'}</p>
       <button class="btn block" id="exp" type="button">バックアップを書き出す（JSON）</button>
+      <button class="btn block" id="anki" type="button">Anki用に書き出す（ヒント付きTSV）</button>
       <label class="btn block" style="text-align:center">バックアップから復元<input type="file" id="imp" accept="application/json,.json" hidden></label>
     </div>
     <h2>iPhoneのショートカットで集める</h2>
@@ -636,6 +642,7 @@ function renderSettings() {
   $('#voice').onchange = (e) => { s.voice = e.target.value; save(); };
   $('#test').onclick = () => speak("Let me bring this up again at next week's meeting.");
   $('#exp').onclick = exportBackup;
+  $('#anki').onclick = exportAnki;
   $('#imp').onchange = (e) => importBackup(e.target.files[0]);
   let armed = false;
   $('#wipe').onclick = (e) => {
@@ -657,6 +664,22 @@ function exportBackup() {
   const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
   markBackup();
+}
+function exportAnki() {
+  const clean = (t) => String(t || '').replace(/[\t\r\n]+/g, ' ');
+  const rows = db.cards.filter((c) => !isDraft(c)).map((c) =>
+    [clean(c.jp) + '<br><br>' + clean(initialsHint(c.en)), clean(c.en) + (c.note ? '<br><br>' + clean(c.note) : ''), clean(deckName(c.deck)).replace(/\s+/g, '_')].join('\t'));
+  const data = '#separator:tab\n#html:true\n#tags column:3\n' + rows.join('\n') + '\n';
+  downloadText(data, `shunkan-anki-${dayKey()}.txt`, 'text/plain');
+}
+function downloadText(data, name, type) {
+  try {
+    const file = new File([data], name, { type });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) { navigator.share({ files: [file], title: name }).catch(() => {}); return; }
+  } catch (e) { /* fall through */ }
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 function markBackup() { db.settings.lastBackup = Date.now(); save(); toast('書き出しました'); if (route().name === 'settings') renderSettings(); }
 function importBackup(file) {
