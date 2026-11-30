@@ -41,6 +41,7 @@ let db = store.load() || { version: 1, cards: [], log: {} };
 db.settings = Object.assign({}, DEFAULT_SETTINGS, db.settings || {});
 db.log = db.log || {};
 if (!Array.isArray(db.decks) || !db.decks.length) db.decks = [{ id: 'd1', name: 'ファイル1' }];
+db.deleted = db.deleted || {}; db.deckDeleted = db.deckDeleted || {};
 for (const c of db.cards) if (!db.decks.some((d) => d.id === c.deck)) c.deck = db.decks[0].id;
 const save = () => { const ok = store.save(db); if (ok && window.cloudRef) window.cloudRef.markDirty(); return ok; };
 
@@ -97,8 +98,13 @@ function nextDeckName() {
   while (db.decks.some((d) => d.name === `ファイル${n}`)) n++;
   return `ファイル${n}`;
 }
+function removeCards(pred) {
+  const now = Date.now();
+  db.cards = db.cards.filter((c) => { if (pred(c)) { db.deleted[c.id] = now; return false; } return true; });
+}
+function restoreCard(c) { delete db.deleted[c.id]; db.cards.push({ ...c, updated: Date.now() }); }
 function addDeck(name) {
-  const d = { id: 'd' + uid(), name: (name || '').trim() || nextDeckName() };
+  const d = { id: 'd' + uid(), name: (name || '').trim() || nextDeckName(), updated: Date.now() };
   db.decks.push(d); save(); return d;
 }
 function deckSelect(id, selected, withAll = false) {
@@ -261,7 +267,7 @@ function renderReview() {
   const q = counts();
   const card = nextCard();
   if (!card || current?.id !== card.id) { current = card; revealed = false; typedAnswer = ''; }
-  const syncWarn = cloud.enabled() && cloud.cfg.error ? `<div class="notice warn small" style="margin-bottom:8px">自動バックアップが止まっています：${esc(cloud.cfg.error)}（<a href="#settings">設定</a>）</div>` : '';
+  const syncWarn = cloud.enabled() && cloud.cfg.error ? `<div class="notice warn small" style="margin-bottom:8px">自動同期が止まっています：${esc(cloud.cfg.error)}（<a href="#settings">設定</a>）</div>` : '';
   const deckBar = syncWarn + (db.decks.length > 1 ? `<div style="margin-bottom:4px">${deckSelect('rdeck', q.deck, true)}</div>` : '');
   const stats = `<div class="stats"><span class="n"><b>${q.newCards.length}</b>新規</span><span class="l"><b>${q.learning.length}</b>学習中</span><span class="r"><b>${q.review.length}</b>復習</span></div>`;
 
@@ -314,7 +320,7 @@ function renderReview() {
             <button class="grade hard" data-g="2" type="button"><strong>難しい</strong><small>${labels[1]}</small></button>
             <button class="grade good" data-g="3" type="button"><strong>正解</strong><small>${labels[2]}</small></button>
             <button class="grade easy" data-g="4" type="button"><strong>簡単</strong><small>${labels[3]}</small></button>
-          </div>` : `<button class="btn primary block" id="show" type="button">タップして答えを見る</button>`}
+          </div>` : `<button class="btn primary block" id="show" type="button">${matchMedia('(hover: hover) and (pointer: fine)').matches ? '答えを見る（Spaceキー／評価は1〜4キー）' : 'タップして答えを見る'}</button>`}
       </div>
     </article>
     ${undoStack ? '<div style="text-align:center;margin-top:12px"><button class="btn ghost small" id="undo" type="button">直前の評価を取り消す</button></div>' : ''}`;
@@ -388,7 +394,7 @@ function renderAdd(params = {}) {
     const c = newCard({ jp: J, en: E, note: note.value, deck });
     db.cards.push(c); db.settings.lastDeck = deck; save(); updateBadges();
     jp.value = en.value = note.value = ''; prev();
-    toast(isDraft(c) ? '下書きとして保存しました' : '保存しました', { label: '取り消す', fn: () => { db.cards = db.cards.filter((x) => x.id !== c.id); save(); updateBadges(); } });
+    toast(isDraft(c) ? '下書きとして保存しました' : '保存しました', { label: '取り消す', fn: () => { removeCards((x) => x.id === c.id); save(); updateBadges(); } });
     jp.focus();
   };
   $('#save').onclick = doSave;
@@ -474,12 +480,12 @@ function openDeckEdit(id) {
     <div class="row" style="margin-top:12px"><button class="btn ghost" id="dc" type="button">キャンセル</button><button class="btn primary" id="do" type="button" style="flex:1">保存</button></div>
     ${db.decks.length > 1 ? `<button class="btn danger block small" id="ddel" type="button" style="margin-top:16px">このファイルを削除（${n}件の文も削除）</button>` : ''}`, (d) => {
     $('#dc', d).onclick = closeDialog;
-    $('#do', d).onclick = () => { const v = $('#dn', d).value.trim(); if (!v) { toast('名前を入力してください'); return; } dk.name = v; save(); closeDialog(); render(); toast('名前を変更しました'); };
+    $('#do', d).onclick = () => { const v = $('#dn', d).value.trim(); if (!v) { toast('名前を入力してください'); return; } dk.name = v; dk.updated = Date.now(); save(); closeDialog(); render(); toast('名前を変更しました'); };
     let armed = false;
     const del = $('#ddel', d);
     if (del) del.onclick = () => {
       if (!armed) { armed = true; del.textContent = 'もう一度押すと削除します'; return; }
-      db.cards = db.cards.filter((c) => c.deck !== id); db.decks = db.decks.filter((x) => x.id !== id);
+      removeCards((c) => c.deck === id); db.decks = db.decks.filter((x) => x.id !== id); db.deckDeleted[id] = Date.now();
       if (db.settings.lastDeck === id) db.settings.lastDeck = ''; if (db.settings.reviewDeck === id) db.settings.reviewDeck = '';
       listDeck = ''; save(); closeDialog(); render(); toast('ファイルを削除しました');
     };
@@ -524,8 +530,8 @@ function openEditor(card) {
     $('#edel', d).onclick = (e) => {
       if (!armed) { armed = true; e.target.textContent = 'もう一度押すと削除'; return; }
       const backup = card;
-      db.cards = db.cards.filter((c) => c.id !== card.id); save(); closeDialog(); current = null; render();
-      toast('削除しました', { label: '元に戻す', fn: () => { db.cards.push(backup); save(); render(); } });
+      removeCards((c) => c.id === card.id); save(); closeDialog(); current = null; render();
+      toast('削除しました', { label: '元に戻す', fn: () => { restoreCard(backup); save(); render(); } });
     };
   });
 }
@@ -613,14 +619,13 @@ function renderSettings() {
         `<option value="${esc(x.name)}" ${x.name === s.voice ? 'selected' : ''}>${esc(x.name)}（${esc(x.lang)}）</option>`).join('')}</select></label>
       <button class="btn block" id="test" type="button" style="margin-top:10px">読み上げを試す</button>
     </div>
-    <h2>自動バックアップ（機種変更・故障に備える）</h2>
+    <h2>自動同期・バックアップ（iPhone・パソコン共通）</h2>
     <div class="panel stack">
       <div class="small" id="syncStatus">${cloud.statusHTML()}</div>
-      ${cloud.enabled() ? `<p class="small muted" style="margin:0">保存先：${esc(cloud.cfg.repo)}（非公開）。変更から約20秒後に自動で保存します（間隔は最短5分）。</p>
-        <button class="btn primary block" id="syncNow" type="button">今すぐバックアップ</button>
-        <button class="btn block" id="syncPull" type="button">クラウドから復元（この端末と統合）</button>
+      ${cloud.enabled() ? `<p class="small muted" style="margin:0">保存先：${esc(cloud.cfg.repo)}（非公開）。変更から約15秒後に送信し、開いたとき・画面に戻ったとき・90秒ごとに他の端末の変更を取り込みます。</p>
+        <button class="btn primary block" id="syncNow" type="button">今すぐ同期</button>
         <button class="btn ghost block small" id="syncOff" type="button">接続を解除</button>`
-      : `<p class="small muted" style="margin:0">あなた専用の非公開GitHubリポジトリに、学習データを自動で保存します。新しいiPhoneでも同じ設定をすれば、そのまま復元できます。</p>
+      : `<p class="small muted" style="margin:0">あなた専用の非公開GitHubリポジトリを通して、iPhoneやパソコンなど複数の端末のデータを自動でそろえます。新しい端末でも同じ設定をすれば、そのまま復元できます。</p>
         <label class="field"><span>リポジトリ（所有者/名前）</span><input type="text" id="syncRepo" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="ユーザー名/shunkan-backup"></label>
         <label class="field"><span>アクセストークン</span><input type="password" id="syncToken" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="github_pat_..."></label>
         <button class="btn primary block" id="syncOn" type="button">接続する</button>`}
@@ -661,17 +666,12 @@ function renderSettings() {
   if (on) on.onclick = async () => {
     on.disabled = true; on.textContent = '確認中…';
     try {
-      const { exists } = await cloud.connect($('#syncRepo').value, $('#syncToken').value);
-      if (exists && db.cards.length === 0) {
-        const data = await cloud.pull(); const r = mergeData(data); toast(`接続しました。${r.added}件を復元しました`);
-      } else if (exists) {
-        const data = await cloud.pull(); const r = mergeData(data); await cloud.push('connect'); toast(`接続しました（クラウドから${r.added}件を統合）`);
-      } else { await cloud.push('first'); toast('接続して、最初のバックアップを保存しました'); }
-      renderSettings();
+      const { added } = await cloud.connect($('#syncRepo').value, $('#syncToken').value);
+      toast(added ? `接続しました。${added}件を取り込みました` : '接続して同期しました');
+      render();
     } catch (e) { toast(e.message); on.disabled = false; on.textContent = '接続する'; }
   };
-  const now = $('#syncNow'); if (now) now.onclick = async () => { now.disabled = true; const ok = await cloud.push('manual'); toast(ok ? 'バックアップしました' : '失敗しました：' + (cloud.cfg.error || '')); now.disabled = false; };
-  const pl = $('#syncPull'); if (pl) pl.onclick = async () => { try { const r = mergeData(await cloud.pull()); toast(`復元：追加${r.added}件・更新${r.replaced}件`); } catch (e) { toast(e.message); } };
+  const now = $('#syncNow'); if (now) now.onclick = async () => { now.disabled = true; const ok = await cloud.sync('manual'); toast(ok ? '同期しました' : '失敗しました：' + (cloud.cfg.error || '')); now.disabled = false; };
   let offArmed = false;
   const off = $('#syncOff'); if (off) off.onclick = () => { if (!offArmed) { offArmed = true; off.textContent = 'もう一度押すと解除（データは消えません）'; return; } cloud.disconnect(); renderSettings(); toast('接続を解除しました'); };
   $('#anki').onclick = exportAnki;
@@ -679,7 +679,7 @@ function renderSettings() {
   let armed = false;
   $('#wipe').onclick = (e) => {
     if (!armed) { armed = true; e.target.textContent = 'もう一度押すとすべて削除'; return; }
-    db.cards = []; db.log = {}; save(); updateBadges(); render(); toast('削除しました');
+    removeCards(() => true); db.log = {}; save(); updateBadges(); render(); toast('削除しました');
   };
 }
 function exportBackup() {
@@ -715,25 +715,45 @@ function downloadText(data, name, type) {
 }
 function markBackup() { db.settings.lastBackup = Date.now(); save(); toast('書き出しました'); if (route().name === 'settings') renderSettings(); }
 const touched = (c) => Math.max(c.updated || 0, c.lastReview || 0);
-function mergeData(data) {
+const PRUNE = 180 * DAY;
+// 2つのデータを統合する。カードは新しく更新された方を採用し、削除の記録（tombstone）も反映する。
+function mergeInto(data, { persist = true } = {}) {
   if (!data || !Array.isArray(data.cards)) throw new Error('bad');
+  const before = canon();
+  for (const [id, t] of Object.entries(data.deleted || {})) db.deleted[id] = Math.max(db.deleted[id] || 0, t);
+  for (const [id, t] of Object.entries(data.deckDeleted || {})) db.deckDeleted[id] = Math.max(db.deckDeleted[id] || 0, t);
+  let added = 0, replaced = 0;
   for (const d of data.decks || []) {
     const mine = deckById(d.id);
-    if (!mine) db.decks.push({ id: d.id, name: d.name }); else if (!db.cards.some((c) => c.deck === d.id)) mine.name = d.name;
+    if (!mine) db.decks.push({ id: d.id, name: d.name, updated: d.updated || 0 });
+    else if ((d.updated || 0) > (mine.updated || 0)) { mine.name = d.name; mine.updated = d.updated; }
   }
-  let added = 0, replaced = 0;
   for (const c of data.cards.filter((x) => x && x.id)) {
     const i = db.cards.findIndex((x) => x.id === c.id);
     if (i >= 0) { if (touched(c) > touched(db.cards[i])) { db.cards[i] = c; replaced++; } }
-    else { db.cards.push(c); added++; }
+    else if (!(db.deleted[c.id] >= touched(c))) { db.cards.push(c); added++; }
   }
+  db.cards = db.cards.filter((c) => !(db.deleted[c.id] >= touched(c)));
+  for (const c of db.cards) if (db.deleted[c.id]) delete db.deleted[c.id];
+  db.decks = db.decks.filter((d) => !(db.deckDeleted[d.id] >= (d.updated || 0)) || db.cards.some((c) => c.deck === d.id));
+  if (!db.decks.length) db.decks = [{ id: 'd1', name: 'ファイル1', updated: 0 }];
   for (const c of db.cards) if (!deckById(c.deck)) c.deck = db.decks[0].id;
   if (data.log) for (const [k, v] of Object.entries(data.log)) {
     const m = db.log[k]; db.log[k] = m ? { new: Math.max(m.new, v.new || 0), reviews: Math.max(m.reviews, v.reviews || 0) } : v;
   }
-  save(); updateBadges(); render();
-  return { added, replaced };
+  const changed = canon() !== before;
+  if (changed) persist ? save() : store.save(db);
+  return { added, replaced, changed };
 }
+function snapshotOf(x) {
+  const cut = Date.now() - PRUNE;
+  const keep = (o) => Object.fromEntries(Object.entries(o || {}).filter(([, t]) => t > cut).sort());
+  const byId = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return { decks: [...(x.decks || [])].sort(byId), cards: [...(x.cards || [])].sort(byId), deleted: keep(x.deleted), deckDeleted: keep(x.deckDeleted),
+    log: Object.fromEntries(Object.entries(x.log || {}).sort()) };
+}
+function canon(x = db) { return JSON.stringify(snapshotOf(x)); }
+function mergeData(data) { const r = mergeInto(data); updateBadges(); render(); return r; }
 function importBackup(file) {
   if (!file) return;
   const r = new FileReader();
@@ -749,9 +769,9 @@ function importBackup(file) {
 const cloud = (() => {
   const SKEY = 'shunkan.sync';
   const PATH = 'backup/shunkan.json';
-  const MIN_GAP = 5 * MIN, DEBOUNCE = 20 * 1000;
+  const DEBOUNCE = 15 * 1000, MIN_GAP = 60 * 1000, POLL = 90 * 1000;
   let cfg = {}; try { cfg = JSON.parse(store.getRaw(SKEY) || '{}'); } catch (e) { cfg = {}; }
-  let timer = null, busy = false;
+  let timer = null, busy = false, again = false;
   const persist = () => store.setRaw(SKEY, JSON.stringify(cfg));
   const enabled = () => !!(cfg.repo && cfg.token);
   const api = (path, opt = {}) => fetch(`https://api.github.com/repos/${cfg.repo}/contents/${path}`, {
@@ -759,68 +779,93 @@ const cloud = (() => {
     headers: { Authorization: `Bearer ${cfg.token}`, 'X-GitHub-Api-Version': '2022-11-28', Accept: 'application/vnd.github+json', ...(opt.headers || {}) },
   });
   const b64 = (str) => { const bytes = new TextEncoder().encode(str); let bin = ''; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(bin); };
+  const unb64 = (b) => new TextDecoder().decode(Uint8Array.from(atob(b.replace(/\s/g, '')), (ch) => ch.charCodeAt(0)));
   const errText = (st) => st === 401 ? 'トークンが無効か期限切れです' : st === 403 ? 'トークンに書き込み権限がありません' : st === 404 ? 'リポジトリが見つかりません（名前か権限を確認）' : `GitHubエラー（${st}）`;
-  async function remoteSha() {
+  async function getRemote() {
     const r = await api(PATH);
     if (r.status === 404) return null;
     if (!r.ok) throw new Error(errText(r.status));
-    return (await r.json()).sha;
+    const meta = await r.json();
+    let text;
+    if (meta.content && meta.encoding === 'base64') text = unb64(meta.content);
+    else { const raw = await api(PATH, { headers: { Accept: 'application/vnd.github.raw+json' } }); if (!raw.ok) throw new Error(errText(raw.status)); text = await raw.text(); }
+    return { sha: meta.sha, data: JSON.parse(text) };
   }
-  async function push(reason = 'auto') {
-    if (!enabled() || busy || !navigator.onLine) return false;
-    busy = true;
+  async function putRemote(sha, reason) {
+    const snap = snapshotOf(db);
+    const body = JSON.stringify({ app: 'shunkan', exported: new Date().toISOString(), version: db.version, ...snap }, null, 1);
+    const r = await api(PATH, { method: 'PUT', body: JSON.stringify({ message: `sync ${new Date().toISOString()} (${db.cards.length} cards, ${reason})`, content: b64(body), ...(sha ? { sha } : {}) }) });
+    if (r.status === 409 || r.status === 422) return 'conflict';
+    if (!r.ok) throw new Error(errText(r.status));
+    return (await r.json()).content.sha;
+  }
+  // 同期：クラウドの最新を取り込み → 統合 → 差があれば書き戻す
+  async function sync(reason = 'auto') {
+    if (!enabled() || !navigator.onLine) return false;
+    if (busy) { again = true; return false; }
+    busy = true; clearTimeout(timer);
+    let ok = false, localChanged = false;
     try {
-      const body = JSON.stringify({ app: 'shunkan', exported: new Date().toISOString(), version: db.version, decks: db.decks, cards: db.cards, log: db.log }, null, 1);
-      let sha = cfg.sha || (await remoteSha());
-      const put = (sh) => api(PATH, { method: 'PUT', body: JSON.stringify({ message: `backup ${new Date().toISOString()} (${db.cards.length} cards, ${reason})`, content: b64(body), ...(sh ? { sha: sh } : {}) }) });
-      let r = await put(sha);
-      if (r.status === 409 || r.status === 422) { sha = await remoteSha(); r = await put(sha); }
-      if (!r.ok) throw new Error(errText(r.status));
-      cfg.sha = (await r.json()).content.sha; cfg.lastPush = Date.now(); cfg.dirty = false; cfg.error = ''; persist();
-      return true;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const remote = await getRemote();
+        let needPush = cfg.dirty || !remote;
+        if (remote && remote.sha !== cfg.sha) {
+          const r = mergeInto(remote.data, { persist: false });
+          localChanged = localChanged || r.changed;
+          needPush = canon() !== canon(remote.data);
+        }
+        if (!needPush) { cfg.sha = remote ? remote.sha : cfg.sha; ok = true; break; }
+        const sha = await putRemote(remote && remote.sha, reason);
+        if (sha === 'conflict') continue;
+        cfg.sha = sha; cfg.lastPush = Date.now(); ok = true; break;
+      }
+      if (!ok) throw new Error('同時に更新されたため保存できませんでした。少し待って再試行します');
+      cfg.dirty = false; cfg.lastSync = Date.now(); cfg.error = ''; persist();
     } catch (e) {
-      cfg.error = e.message || '通信に失敗しました'; persist(); return false;
-    } finally { busy = false; refreshStatus(); }
+      cfg.error = e.message || '通信に失敗しました'; persist();
+    } finally {
+      busy = false;
+      if (localChanged) { if (!revealed && !$('#dialog').open) render(); else updateBadges(); }
+      refreshStatus();
+      if (again) { again = false; schedule(); }
+    }
+    return ok;
   }
-  function schedule() {
+  function schedule(delay = DEBOUNCE) {
     if (!enabled()) return;
     clearTimeout(timer);
-    const wait = Math.max(DEBOUNCE, (cfg.lastPush || 0) + MIN_GAP - Date.now());
-    timer = setTimeout(() => push(), wait);
+    const wait = Math.max(delay, (cfg.lastPush || 0) + MIN_GAP - Date.now());
+    timer = setTimeout(() => sync(), wait);
   }
   function markDirty() { if (!enabled()) return; cfg.dirty = true; persist(); schedule(); }
-  async function pull() {
-    const r = await api(PATH, { headers: { Accept: 'application/vnd.github.raw+json' } });
-    if (r.status === 404) throw new Error('まだバックアップがありません');
-    if (!r.ok) throw new Error(errText(r.status));
-    return JSON.parse(await r.text());
-  }
+  async function pull() { const r = await getRemote(); if (!r) throw new Error('まだバックアップがありません'); return r.data; }
   async function connect(repo, token) {
     cfg = { repo: repo.trim().replace(/^https:\/\/github\.com\//, '').replace(/\/$/, ''), token: token.trim() };
     const r = await fetch(`https://api.github.com/repos/${cfg.repo}`, { headers: { Authorization: `Bearer ${cfg.token}`, Accept: 'application/vnd.github+json' } });
     if (!r.ok) { const m = errText(r.status); cfg = {}; persist(); throw new Error(m); }
     const info = await r.json();
     if (!info.private) { cfg = {}; persist(); throw new Error('公開リポジトリには保存できません。非公開のリポジトリを指定してください'); }
-    let exists = false; try { exists = !!(await remoteSha()); } catch (e) { /* ignore */ }
     persist();
-    return { exists };
+    const before = db.cards.length;
+    const ok = await sync('connect');
+    if (!ok) throw new Error(cfg.error || '同期に失敗しました');
+    return { added: Math.max(0, db.cards.length - before) };
   }
   function disconnect() { cfg = {}; persist(); clearTimeout(timer); }
   function refreshStatus() { const el = $('#syncStatus'); if (el) el.innerHTML = statusHTML(); updateBadges(); }
   function statusHTML() {
     if (!enabled()) return '未設定';
     if (cfg.error) return `<span style="color:var(--again)">失敗：${esc(cfg.error)}</span>`;
-    if (!cfg.lastPush) return '設定済み（まだ保存していません）';
-    const d = new Date(cfg.lastPush);
-    return `最終保存 ${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}${cfg.dirty ? '（未保存の変更あり）' : ''}`;
+    if (!cfg.lastSync) return '設定済み（まだ同期していません）';
+    const d = new Date(cfg.lastSync);
+    return `最終同期 ${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}${cfg.dirty ? '（未送信の変更あり）' : ''}`;
   }
-  // 起動時・復帰時：未保存の変更があれば送る。閉じるときにも送ってみる。
-  document.addEventListener('visibilitychange', () => { if (document.hidden && cfg.dirty) push('close'); else if (!document.hidden && cfg.dirty) schedule(); });
-  window.addEventListener('online', () => { if (cfg.dirty) schedule(); });
-  if (cfg.dirty) setTimeout(() => push('start'), 3000);
-  // 変更がなくても、最後の保存から1日以上空いていれば記録を残す
-  else if (enabled() && db.cards.length && Date.now() - (cfg.lastPush || 0) > DAY) setTimeout(() => push('daily'), 5000);
-  return { enabled, push, pull, connect, disconnect, markDirty, statusHTML, get cfg() { return cfg; } };
+  // 開いたとき・画面に戻ったとき・定期的に、他の端末の変更を取り込む。閉じるときは未送信分を送る。
+  document.addEventListener('visibilitychange', () => { if (!enabled()) return; if (document.hidden) { if (cfg.dirty) sync('close'); } else sync('focus'); });
+  window.addEventListener('online', () => sync('online'));
+  setInterval(() => { if (enabled() && !document.hidden) sync('poll'); }, POLL);
+  if (enabled()) setTimeout(() => sync('start'), 1500);
+  return { enabled, sync, pull, connect, disconnect, markDirty, statusHTML, get cfg() { return cfg; } };
 })();
 window.cloudRef = cloud;
 
