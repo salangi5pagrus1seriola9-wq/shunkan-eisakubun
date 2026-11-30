@@ -27,6 +27,8 @@ const store = (() => {
       if (!ok) return mem;
       try { return JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { return null; }
     },
+    getRaw(k) { if (!ok) return null; try { return localStorage.getItem(k); } catch (e) { return null; } },
+    setRaw(k, v) { if (!ok) return; try { localStorage.setItem(k, v); } catch (e) { /* ignore */ } },
     save(data) {
       if (!ok) { mem = data; return true; }
       try { localStorage.setItem(KEY, JSON.stringify(data)); return true; }
@@ -40,7 +42,7 @@ db.settings = Object.assign({}, DEFAULT_SETTINGS, db.settings || {});
 db.log = db.log || {};
 if (!Array.isArray(db.decks) || !db.decks.length) db.decks = [{ id: 'd1', name: 'ファイル1' }];
 for (const c of db.cards) if (!db.decks.some((d) => d.id === c.deck)) c.deck = db.decks[0].id;
-const save = () => store.save(db);
+const save = () => { const ok = store.save(db); if (ok && window.cloudRef) window.cloudRef.markDirty(); return ok; };
 
 if (navigator.storage && navigator.storage.persist) { navigator.storage.persist().catch(() => {}); }
 
@@ -259,7 +261,8 @@ function renderReview() {
   const q = counts();
   const card = nextCard();
   if (!card || current?.id !== card.id) { current = card; revealed = false; typedAnswer = ''; }
-  const deckBar = db.decks.length > 1 ? `<div style="margin-bottom:4px">${deckSelect('rdeck', q.deck, true)}</div>` : '';
+  const syncWarn = cloud.enabled() && cloud.cfg.error ? `<div class="notice warn small" style="margin-bottom:8px">自動バックアップが止まっています：${esc(cloud.cfg.error)}（<a href="#settings">設定</a>）</div>` : '';
+  const deckBar = syncWarn + (db.decks.length > 1 ? `<div style="margin-bottom:4px">${deckSelect('rdeck', q.deck, true)}</div>` : '');
   const stats = `<div class="stats"><span class="n"><b>${q.newCards.length}</b>新規</span><span class="l"><b>${q.learning.length}</b>学習中</span><span class="r"><b>${q.review.length}</b>復習</span></div>`;
 
   if (!db.cards.length) {
@@ -610,9 +613,21 @@ function renderSettings() {
         `<option value="${esc(x.name)}" ${x.name === s.voice ? 'selected' : ''}>${esc(x.name)}（${esc(x.lang)}）</option>`).join('')}</select></label>
       <button class="btn block" id="test" type="button" style="margin-top:10px">読み上げを試す</button>
     </div>
-    <h2>バックアップ</h2>
+    <h2>自動バックアップ（機種変更・故障に備える）</h2>
     <div class="panel stack">
-      <p class="small muted" style="margin:0">データはこのiPhoneの中だけに保存されています。月に一度ほど書き出して、iCloud Driveなどに保存しておくと安心です。${s.lastBackup ? `前回：${fmtDate(s.lastBackup)}` : 'まだ書き出していません。'}</p>
+      <div class="small" id="syncStatus">${cloud.statusHTML()}</div>
+      ${cloud.enabled() ? `<p class="small muted" style="margin:0">保存先：${esc(cloud.cfg.repo)}（非公開）。変更から約20秒後に自動で保存します（間隔は最短5分）。</p>
+        <button class="btn primary block" id="syncNow" type="button">今すぐバックアップ</button>
+        <button class="btn block" id="syncPull" type="button">クラウドから復元（この端末と統合）</button>
+        <button class="btn ghost block small" id="syncOff" type="button">接続を解除</button>`
+      : `<p class="small muted" style="margin:0">あなた専用の非公開GitHubリポジトリに、学習データを自動で保存します。新しいiPhoneでも同じ設定をすれば、そのまま復元できます。</p>
+        <label class="field"><span>リポジトリ（所有者/名前）</span><input type="text" id="syncRepo" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="ユーザー名/shunkan-backup"></label>
+        <label class="field"><span>アクセストークン</span><input type="password" id="syncToken" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="github_pat_..."></label>
+        <button class="btn primary block" id="syncOn" type="button">接続する</button>`}
+    </div>
+    <h2>手動バックアップ</h2>
+    <div class="panel stack">
+      <p class="small muted" style="margin:0">自動バックアップとは別に、ファイルとして控えを残せます（iCloud Driveなどに保存）。${s.lastBackup ? `前回：${fmtDate(s.lastBackup)}` : 'まだ書き出していません。'}</p>
       <button class="btn block" id="exp" type="button">バックアップを書き出す（JSON）</button>
       <button class="btn block" id="anki" type="button">Anki用に書き出す（ヒント付きTSV）</button>
       <label class="btn block" style="text-align:center">バックアップから復元<input type="file" id="imp" accept="application/json,.json" hidden></label>
@@ -642,6 +657,23 @@ function renderSettings() {
   $('#voice').onchange = (e) => { s.voice = e.target.value; save(); };
   $('#test').onclick = () => speak("Let me bring this up again at next week's meeting.");
   $('#exp').onclick = exportBackup;
+  const on = $('#syncOn');
+  if (on) on.onclick = async () => {
+    on.disabled = true; on.textContent = '確認中…';
+    try {
+      const { exists } = await cloud.connect($('#syncRepo').value, $('#syncToken').value);
+      if (exists && db.cards.length === 0) {
+        const data = await cloud.pull(); const r = mergeData(data); toast(`接続しました。${r.added}件を復元しました`);
+      } else if (exists) {
+        const data = await cloud.pull(); const r = mergeData(data); await cloud.push('connect'); toast(`接続しました（クラウドから${r.added}件を統合）`);
+      } else { await cloud.push('first'); toast('接続して、最初のバックアップを保存しました'); }
+      renderSettings();
+    } catch (e) { toast(e.message); on.disabled = false; on.textContent = '接続する'; }
+  };
+  const now = $('#syncNow'); if (now) now.onclick = async () => { now.disabled = true; const ok = await cloud.push('manual'); toast(ok ? 'バックアップしました' : '失敗しました：' + (cloud.cfg.error || '')); now.disabled = false; };
+  const pl = $('#syncPull'); if (pl) pl.onclick = async () => { try { const r = mergeData(await cloud.pull()); toast(`復元：追加${r.added}件・更新${r.replaced}件`); } catch (e) { toast(e.message); } };
+  let offArmed = false;
+  const off = $('#syncOff'); if (off) off.onclick = () => { if (!offArmed) { offArmed = true; off.textContent = 'もう一度押すと解除（データは消えません）'; return; } cloud.disconnect(); renderSettings(); toast('接続を解除しました'); };
   $('#anki').onclick = exportAnki;
   $('#imp').onchange = (e) => importBackup(e.target.files[0]);
   let armed = false;
@@ -682,26 +714,115 @@ function downloadText(data, name, type) {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 function markBackup() { db.settings.lastBackup = Date.now(); save(); toast('書き出しました'); if (route().name === 'settings') renderSettings(); }
+const touched = (c) => Math.max(c.updated || 0, c.lastReview || 0);
+function mergeData(data) {
+  if (!data || !Array.isArray(data.cards)) throw new Error('bad');
+  for (const d of data.decks || []) {
+    const mine = deckById(d.id);
+    if (!mine) db.decks.push({ id: d.id, name: d.name }); else if (!db.cards.some((c) => c.deck === d.id)) mine.name = d.name;
+  }
+  let added = 0, replaced = 0;
+  for (const c of data.cards.filter((x) => x && x.id)) {
+    const i = db.cards.findIndex((x) => x.id === c.id);
+    if (i >= 0) { if (touched(c) > touched(db.cards[i])) { db.cards[i] = c; replaced++; } }
+    else { db.cards.push(c); added++; }
+  }
+  for (const c of db.cards) if (!deckById(c.deck)) c.deck = db.decks[0].id;
+  if (data.log) for (const [k, v] of Object.entries(data.log)) {
+    const m = db.log[k]; db.log[k] = m ? { new: Math.max(m.new, v.new || 0), reviews: Math.max(m.reviews, v.reviews || 0) } : v;
+  }
+  save(); updateBadges(); render();
+  return { added, replaced };
+}
 function importBackup(file) {
   if (!file) return;
   const r = new FileReader();
   r.onload = () => {
-    try {
-      const data = JSON.parse(r.result);
-      if (!Array.isArray(data.cards)) throw new Error();
-      const ids = new Set(db.cards.map((c) => c.id));
-      const incoming = data.cards.filter((c) => c && c.id);
-      let added = 0, replaced = 0;
-      for (const c of incoming) {
-        if (ids.has(c.id)) { const i = db.cards.findIndex((x) => x.id === c.id); if ((c.updated || 0) >= (db.cards[i].updated || 0)) { db.cards[i] = c; replaced++; } }
-        else { db.cards.push(c); added++; }
-      }
-      if (data.log) db.log = Object.assign({}, data.log, db.log);
-      save(); updateBadges(); render(); toast(`復元：追加${added}件・更新${replaced}件`);
-    } catch (e) { toast('バックアップファイルを読み込めませんでした'); }
+    try { const { added, replaced } = mergeData(JSON.parse(r.result)); toast(`復元：追加${added}件・更新${replaced}件`); }
+    catch (e) { toast('バックアップファイルを読み込めませんでした'); }
   };
   r.readAsText(file);
 }
+
+// ---------- 自動バックアップ（非公開のGitHubリポジトリへ） ----------
+// 接続情報（トークン）は端末内の別キーに保存し、書き出すバックアップには含めない。
+const cloud = (() => {
+  const SKEY = 'shunkan.sync';
+  const PATH = 'backup/shunkan.json';
+  const MIN_GAP = 5 * MIN, DEBOUNCE = 20 * 1000;
+  let cfg = {}; try { cfg = JSON.parse(store.getRaw(SKEY) || '{}'); } catch (e) { cfg = {}; }
+  let timer = null, busy = false;
+  const persist = () => store.setRaw(SKEY, JSON.stringify(cfg));
+  const enabled = () => !!(cfg.repo && cfg.token);
+  const api = (path, opt = {}) => fetch(`https://api.github.com/repos/${cfg.repo}/contents/${path}`, {
+    ...opt, cache: 'no-store',
+    headers: { Authorization: `Bearer ${cfg.token}`, 'X-GitHub-Api-Version': '2022-11-28', Accept: 'application/vnd.github+json', ...(opt.headers || {}) },
+  });
+  const b64 = (str) => { const bytes = new TextEncoder().encode(str); let bin = ''; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(bin); };
+  const errText = (st) => st === 401 ? 'トークンが無効か期限切れです' : st === 403 ? 'トークンに書き込み権限がありません' : st === 404 ? 'リポジトリが見つかりません（名前か権限を確認）' : `GitHubエラー（${st}）`;
+  async function remoteSha() {
+    const r = await api(PATH);
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error(errText(r.status));
+    return (await r.json()).sha;
+  }
+  async function push(reason = 'auto') {
+    if (!enabled() || busy || !navigator.onLine) return false;
+    busy = true;
+    try {
+      const body = JSON.stringify({ app: 'shunkan', exported: new Date().toISOString(), version: db.version, decks: db.decks, cards: db.cards, log: db.log }, null, 1);
+      let sha = cfg.sha || (await remoteSha());
+      const put = (sh) => api(PATH, { method: 'PUT', body: JSON.stringify({ message: `backup ${new Date().toISOString()} (${db.cards.length} cards, ${reason})`, content: b64(body), ...(sh ? { sha: sh } : {}) }) });
+      let r = await put(sha);
+      if (r.status === 409 || r.status === 422) { sha = await remoteSha(); r = await put(sha); }
+      if (!r.ok) throw new Error(errText(r.status));
+      cfg.sha = (await r.json()).content.sha; cfg.lastPush = Date.now(); cfg.dirty = false; cfg.error = ''; persist();
+      return true;
+    } catch (e) {
+      cfg.error = e.message || '通信に失敗しました'; persist(); return false;
+    } finally { busy = false; refreshStatus(); }
+  }
+  function schedule() {
+    if (!enabled()) return;
+    clearTimeout(timer);
+    const wait = Math.max(DEBOUNCE, (cfg.lastPush || 0) + MIN_GAP - Date.now());
+    timer = setTimeout(() => push(), wait);
+  }
+  function markDirty() { if (!enabled()) return; cfg.dirty = true; persist(); schedule(); }
+  async function pull() {
+    const r = await api(PATH, { headers: { Accept: 'application/vnd.github.raw+json' } });
+    if (r.status === 404) throw new Error('まだバックアップがありません');
+    if (!r.ok) throw new Error(errText(r.status));
+    return JSON.parse(await r.text());
+  }
+  async function connect(repo, token) {
+    cfg = { repo: repo.trim().replace(/^https:\/\/github\.com\//, '').replace(/\/$/, ''), token: token.trim() };
+    const r = await fetch(`https://api.github.com/repos/${cfg.repo}`, { headers: { Authorization: `Bearer ${cfg.token}`, Accept: 'application/vnd.github+json' } });
+    if (!r.ok) { const m = errText(r.status); cfg = {}; persist(); throw new Error(m); }
+    const info = await r.json();
+    if (!info.private) { cfg = {}; persist(); throw new Error('公開リポジトリには保存できません。非公開のリポジトリを指定してください'); }
+    let exists = false; try { exists = !!(await remoteSha()); } catch (e) { /* ignore */ }
+    persist();
+    return { exists };
+  }
+  function disconnect() { cfg = {}; persist(); clearTimeout(timer); }
+  function refreshStatus() { const el = $('#syncStatus'); if (el) el.innerHTML = statusHTML(); updateBadges(); }
+  function statusHTML() {
+    if (!enabled()) return '未設定';
+    if (cfg.error) return `<span style="color:var(--again)">失敗：${esc(cfg.error)}</span>`;
+    if (!cfg.lastPush) return '設定済み（まだ保存していません）';
+    const d = new Date(cfg.lastPush);
+    return `最終保存 ${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}${cfg.dirty ? '（未保存の変更あり）' : ''}`;
+  }
+  // 起動時・復帰時：未保存の変更があれば送る。閉じるときにも送ってみる。
+  document.addEventListener('visibilitychange', () => { if (document.hidden && cfg.dirty) push('close'); else if (!document.hidden && cfg.dirty) schedule(); });
+  window.addEventListener('online', () => { if (cfg.dirty) schedule(); });
+  if (cfg.dirty) setTimeout(() => push('start'), 3000);
+  // 変更がなくても、最後の保存から1日以上空いていれば記録を残す
+  else if (enabled() && db.cards.length && Date.now() - (cfg.lastPush || 0) > DAY) setTimeout(() => push('daily'), 5000);
+  return { enabled, push, pull, connect, disconnect, markDirty, statusHTML, get cfg() { return cfg; } };
+})();
+window.cloudRef = cloud;
 
 // ---------- サンプル ----------
 function seedSamples() {

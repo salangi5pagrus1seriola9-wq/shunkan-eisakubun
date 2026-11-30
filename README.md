@@ -8,3 +8,6 @@
 - iOSショートカットから `index.html#add?save=1&text=...` で追加可能（`file=ファイル名` で保存先指定）。
 
 ビルド不要。静的ファイルをそのままHTTPSで配信すれば動きます。
+
+## 自動バックアップ
+設定画面で、非公開のGitHubリポジトリ（例：`shunkan-backup`）と、そのリポジトリだけに Contents の読み書き権限を与えた Fine-grained personal access token を登録すると、`backup/shunkan.json` に自動保存します。トークンは端末内の別キーに保存され、バックアップ本体には含まれません。履歴はGitのコミットとして残ります。
